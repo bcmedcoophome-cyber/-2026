@@ -409,7 +409,7 @@ const FORM = [
 ];
 
 /* ======================== 이하 동작 코드 ======================== */
-const SCREEN_VERSION = '2026-12-10b'; // 화면 버전 (GitHub에서 자동으로 불러옴)
+const SCREEN_VERSION = '2026-12-11a'; // 화면 버전 (GitHub에서 자동으로 불러옴)
 const IS_GAS = typeof google !== 'undefined' && google.script && google.script.run;
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
@@ -1264,7 +1264,9 @@ function newSignToken() {
   const a = new Uint8Array(12); crypto.getRandomValues(a);
   return Array.from(a, b => ('0' + b.toString(16)).slice(-2)).join('') + '-' + Date.now().toString(36);
 }
-function smsLink(key) { return signAppUrl() + '?t=' + cstate['smsTok_' + key] + '&f=' + (cstate.form || 'nhis'); }
+// 문자 링크는 GitHub 서명 화면으로 (구글 주소를 직접 보내면 여러 계정 로그인 때 /u/1/ 이 붙어 안 열림)
+const SIGN_PAGE = ['https:', '', 'bcmedcoophome-cyber.github.io', '-2026', 'sign', ''].join('/');
+function smsLink(key) { return SIGN_PAGE + '?t=' + cstate['smsTok_' + key] + '&f=' + (cstate.form || 'nhis'); }
 function smsStart(key) {
   if (!signAppUrl()) { cErr('「문자서명」 앱이 아직 연결되지 않았습니다. 관리자에게 문의해 주세요.'); return; }
   if (!cstate['smsTok_' + key]) { cstate['smsTok_' + key] = newSignToken(); cstate['smsAt_' + key] = Date.now(); cSave(); }

@@ -409,7 +409,7 @@ const FORM = [
 ];
 
 /* ======================== 이하 동작 코드 ======================== */
-const SCREEN_VERSION = '2026-11-24b'; // 화면 버전 (GitHub에서 자동으로 불러옴)
+const SCREEN_VERSION = '2026-12-10b'; // 화면 버전 (GitHub에서 자동으로 불러옴)
 const IS_GAS = typeof google !== 'undefined' && google.script && google.script.run;
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
@@ -1159,10 +1159,7 @@ const PC_SELF = [
     '제공하는 민감정보의 항목 : 장기요양등급자 1·2등급(거동불편자) 수급자격 확인, 요양비(산소치료, 인공호흡기) 급여 대상자 확인',
     '민감정보 보유 및 이용기간 : 5년',
     '※ 귀하는 위의 민감정보 수집·이용에 대한 동의를 거부할 권리가 있으며, 거부할 경우 시범사업 참여가 제한 될 수 있습니다.',
-    '본인은 「일차의료 방문진료 수가 시범사업」 참여·신청자로 개인정보보호법 제 23조 규정에 의거하여 본인의 민감정보를 제공할 것을 동의합니다.'] },
-  { key: 'c5', title: '5. 개인정보 수집·이용 최종 동의', lines: [
-    '※ 고유식별정보(주민등록번호, 외국인 등록번호)는 국민건강보험법 제63조 및 동법 시행령 제81조에 따라 정보주체의 동의 없이 처리합니다.',
-    '위와 같이 개인정보를 수집·이용하는데 동의하십니까?'] }
+    '본인은 「일차의료 방문진료 수가 시범사업」 참여·신청자로 개인정보보호법 제 23조 규정에 의거하여 본인의 민감정보를 제공할 것을 동의합니다.'] }
 ];
 
 /* ---- 장애인 건강 주치의 시범사업 [별지 제9호 서식] (보내 주신 서식 문구 그대로) ---- */
@@ -1220,7 +1217,7 @@ const FORMS = {
     title: '「일차의료 방문진료 수가 시범사업」 참여를 위한\n개인정보 수집·이용 및 제3자 제공 동의서 (환자용)',
     section: '[ 개인정보 수집·이용 및 제3자 제공 동의서 ]',
     intro: '「일차의료 방문진료 수가 시범사업」 참여를 위하여 아래의 개인정보 수집·이용 및 제3자 제공에 대한 내용을 자세히 읽어 보신 후 동의 여부를 결정하여 주시기 바랍니다.',
-    proxyNote: SIMPLE_PROXY_NOTE, self: PC_SELF, proxy: [], admin: false, sigPhoto: true,
+    proxyNote: SIMPLE_PROXY_NOTE, self: PC_SELF, proxy: [], admin: false,
     addressee: '일차의료 방문진료 수가 시범기관 ' + CENTER_NAME + ' 기관장 귀하' },
   disabled: { label: '장애인주치의', no: '[별지 제9호 서식]', simple: true,
     title: '「장애인 건강 주치의 시범사업」 참여를 위한\n개인정보 수집·이용 및 제3자 제공 동의서 (환자용)',
@@ -1250,7 +1247,7 @@ function cInput(key, label, opt) {
     <input id="c-${key}" data-ckey="${key}" type="${opt.type || 'text'}"${opt.ph ? ` placeholder="${esc(opt.ph)}"` : ''}${opt.num ? ' inputmode="numeric"' : ''}${opt.list ? ` list="${opt.list}" autocomplete="off"` : ''}></div>`;
 }
 function sigHtml(key, label) {
-  const photo = F().sigPhoto; // 일차의료: 문자로 받은 서명 사진 첨부
+  const photo = key === 'self' || key === 'proxy'; // 모든 동의서: 문자로 서명 받기 · 서명 사진 첨부
   return `<div class="field"><span class="label">${esc(label)} <span class="req">*</span></span>
     <div class="sigwrap"><canvas id="sig-${key}"></canvas><div class="ph" id="ph-${key}">${photo ? '손가락으로 서명하거나 [서명 사진 첨부]를 눌러 주세요' : '여기에 손가락으로 서명해 주세요'}</div></div>
     <div class="sigrow"><span>서명일 <b class="sigdate"></b></span><button type="button" class="btn small" data-clear="${key}">지우기</button></div>
@@ -1278,7 +1275,7 @@ function smsShow(key) {
   const tok = cstate['smsTok_' + key];
   if (!tok) { box.hidden = true; box.innerHTML = ''; return; }
   const num = () => String((key === 'proxy' ? cstate.pPhone : cstate.phone) || '').replace(/[^0-9]/g, '');
-  const body = () => '[재택의료센터] 동의서 서명 요청입니다. 아래 링크를 눌러 서명해 주세요. (3일 안에)\n' + smsLink(key);
+  const body = () => '[재택의료센터] 동의서 서명 요청입니다. 아래 링크를 눌러 서명해 주세요. (7일 안에)\n' + smsLink(key);
   box.hidden = false;
   box.innerHTML = `<div>${key === 'proxy' ? '가족' : '어르신'}께 아래 링크를 문자로 보내세요. 링크에는 <b>서명 칸만</b> 있고 개인정보는 없습니다.</div>
     <div class="btns"><button type="button" class="btn small primary" data-smssend="${key}">💬 문자 보내기</button>
@@ -1297,7 +1294,7 @@ function smsShow(key) {
 async function smsCheck(key, manual) {
   const tok = cstate['smsTok_' + key]; if (!tok) return;
   const st = $('smsst-' + key);
-  if (Date.now() - (cstate['smsAt_' + key] || 0) > 3 * 864e5) { if (st) st.textContent = '⌛ 링크가 만료되었습니다(3일). [요청 취소] 후 다시 보내 주세요.'; return; }
+  if (Date.now() - (cstate['smsAt_' + key] || 0) > 7 * 864e5) { if (st) st.textContent = '⌛ 링크가 만료되었습니다(7일). [요청 취소] 후 다시 보내 주세요.'; return; }
   try {
     const res = await callServer('getSmsSignature', tok);
     if (cstate['smsTok_' + key] !== tok) return;
@@ -1385,7 +1382,7 @@ function renderConsent() {
     <label class="check"><input type="checkbox" id="c-proxy" data-ckey="proxy"> ${F().simple ? '환자 본인 대신 가족이 서명합니다' : '대리인(가족)이 작성합니다'}</label>
     <p class="note" style="margin:0">${esc(F().proxyNote)}</p>
     <div id="proxyBox" hidden style="margin-top:12px">
-      ${F().simple ? `<div class="row">${cInput('pName', '가족 성명', { req: true })}${F().sigPhoto ? cInput('pPhone', '가족 연락처 (문자 받을 번호)', { type: 'tel', ph: '010-0000-0000' }) : ''}</div>` : `<div class="row">${cInput('pName', '대리인 성명', { req: true })}${cInput('pPhone', '대리인 연락처', { type: 'tel', ph: '010-0000-0000' })}</div>`}
+      ${F().simple ? `<div class="row">${cInput('pName', '가족 성명', { req: true })}${cInput('pPhone', '가족 연락처 (문자 받을 번호)', { type: 'tel', ph: '010-0000-0000' })}</div>` : `<div class="row">${cInput('pName', '대리인 성명', { req: true })}${cInput('pPhone', '대리인 연락처', { type: 'tel', ph: '010-0000-0000' })}</div>`}
       ${F() === FORMS.clinic ? `<div class="row">${cInput('pBirth', '대리인 생년월일', { ph: '예: 19650312', num: true })}${cInput('pAddr', '대리인 주소', { ph: '위임장에 들어갑니다' })}</div>` : ''}
       <div class="field"><span class="label">${F().simple ? '환자와의 관계' : '신청인과의 관계'} <span class="req">*</span></span><div class="chips">${RELATIONS.map(r => `<button type="button" class="chip" aria-pressed="false" data-ckey="pRel" data-val="${esc(r)}">${esc(r)}</button>`).join('')}</div></div>
       <div id="pRelEtcBox" hidden>${cInput('pRelEtc', '기타 관계', { ph: '예: 조카' })}</div>
@@ -1616,10 +1613,10 @@ const PRIMARY_MAP = {
   blank: [[1, 389, 172, 142, 18]], // 주민번호 칸의 회색 안내문(외국인의 경우…)을 지우고 씀
   check: {
     c1: [[1, 406.5, 732.5], [1, 463.5, 732.5]], c2: [[2, 409.5, 349.5], [2, 466, 349.5]],
-    c3: [[2, 409.5, 733], [2, 466, 733]], c4: [[3, 421.5, 289.5], [3, 480.5, 289.5]], c5: [[3, 413, 543], [3, 472, 543]]
+    c3: [[2, 409.5, 733], [2, 466, 733]], c4: [[3, 421.5, 289.5], [3, 480.5, 289.5]]
   },
-  date: { self2: [3, 567.5, 256, 290, 325], final: [3, 660, 399, 459, 519] },
-  sign: { self2: [3, 247, 585, 277, 571, 50, 18, 28], final: [3, 356, 689, 408, 674, 54, 20, 50] }
+  date: { final: [3, 660, 399, 459, 519] },
+  sign: { final: [3, 356, 689, 408, 674, 54, 20, 50] }
 };
 const DISABLED_MAP = {
   simple: true,

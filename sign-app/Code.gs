@@ -3,6 +3,8 @@
  *  - 이 앱은 개인정보를 읽지도 보여 주지도 않습니다. (이름·생년월일·전화번호 없음)
  *  - 받은 서명 그림은 방문기록지 폴더 안 「문자서명」 폴더에 "<링크번호>.png"로만 저장됩니다.
  *  - 방문기록지 앱이 그 링크번호로 서명을 찾아 동의서 서명란에 넣습니다.
+ *  - 문자 링크는 GitHub 서명 화면(pages/sign)으로 열리고, 그 화면이 doGet(api=1)·doPost로 이 앱과 통신합니다.
+ *    (구글 주소를 직접 열면 여러 계정 로그인 때 /u/1/ 이 붙어 열리지 않는 문제를 피함)
  *  - 링크는 7일 뒤 만료되고, 한 번 서명하면 다시 쓸 수 없습니다.
  */
 const TARGET_FOLDER_ID = '1LA6KMNOLoPhVf8H1qza6v6voN-U-PfeG'; // 방문기록지와 같은 폴더
@@ -34,15 +36,35 @@ function tokenOk_(t) {
   return ts > 0 && now - ts < MAX_DAYS * 864e5 && ts - now < 864e5;
 }
 
+function stateOf_(t) {
+  if (!tokenOk_(t)) return 'bad';
+  return signFolder_().getFilesByName(t + '.png').hasNext() ? 'done' : 'ok';
+}
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
 function doGet(e) {
   const p = (e && e.parameter) || {};
   const t = String(p.t || '');
-  let state = 'ok';
-  if (!tokenOk_(t)) state = 'bad';
-  else if (signFolder_().getFilesByName(t + '.png').hasNext()) state = 'done';
+  const state = stateOf_(t);
+  // GitHub 서명 화면(pages/sign)이 링크 상태를 물어볼 때
+  if (p.api === '1') return json_({ state: state, form: FORM_NAMES[p.f] || '동의서' });
   return HtmlService.createHtmlOutput(page_(t, FORM_NAMES[p.f] || '동의서', state))
     .setTitle('동의서 서명')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1');
+}
+
+/** GitHub 서명 화면(pages/sign)에서 서명 보내기: 본문 {"t": 링크번호, "sig": PNG data URL} */
+function doPost(e) {
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    submitSign(String(body.t || ''), String(body.sig || ''));
+    return json_({ ok: true });
+  } catch (err) {
+    return json_({ ok: false, error: (err && err.message) || '전송하지 못했습니다.' });
+  }
 }
 
 /** 서명 받기 (서명 그림만) */

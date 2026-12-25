@@ -124,7 +124,6 @@
   .thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); }
   .thumb button { position: absolute; top: -7px; right: -7px; width: 30px; height: 30px; border-radius: 50%; border: 2px solid var(--card);
     background: var(--danger); color: #fff; font: 700 14px/1 sans-serif; padding: 0; cursor: pointer; }
-  #docsMain.busy .card { pointer-events: none; opacity: .6; }
   #docsMain section.card > h2 { cursor: default; }
   #docsMain section.card > h2::after { content: none; }
   .ox { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -230,7 +229,7 @@
 <nav class="tabs" role="tablist">
   <button type="button" role="tab" data-tab="visit" aria-selected="true"><i>📝</i>방문기록</button>
   <button type="button" role="tab" data-tab="consent" aria-selected="false"><i>✍️</i>동의서</button>
-  <button type="button" role="tab" data-tab="docs" aria-selected="false"><i>📎</i>자료등록</button>
+  <button type="button" role="tab" data-tab="docs" aria-selected="false"><i>📎</i>자료등록<span class="tab-n" id="docsCount"></span></button>
   <button type="button" role="tab" data-tab="cards" aria-selected="false"><i>🗂</i>환자카드</button>
   <button type="button" role="tab" data-tab="todo" aria-selected="false" hidden><i>📅</i>방문예정<span class="tab-n" id="todoCount"></span></button>
 </nav>
@@ -254,6 +253,7 @@
 <main id="docsMain" hidden>
   <div id="dErr" class="banner danger"></div>
   <div id="dOk" class="banner ok"></div>
+  <div id="dQueue" class="banner info"></div>
   <section class="card"><h2>환자</h2><div class="body">
     <div class="row">
       <div class="field"><label for="d-name">이름 <span class="req">*</span></label><input type="text" id="d-name" autocomplete="off"></div>
@@ -452,7 +452,7 @@ const FORM = [
 ];
 
 /* ======================== 이하 동작 코드 ======================== */
-const SCREEN_VERSION = '2026-12-25a'; // 화면 버전 (GitHub에서 자동으로 불러옴)
+const SCREEN_VERSION = '2026-12-25b'; // 화면 버전 (GitHub에서 자동으로 불러옴)
 const SHOW_TODO = false; // 방문예정 탭: 다시 쓰려면 true (적어 둔 내용은 시트 '방문예정' 탭에 남아 있음)
 const NURSE = document.body.dataset.view === 'nurse'; // 간호사용 링크(?v=nurse): 동의서·자료등록 탭만
 const IS_GAS = typeof google !== 'undefined' && google.script && google.script.run;
@@ -1822,11 +1822,39 @@ function initConsent() {
 
 /* =====================================================================
  *  자료등록 탭 — 사진을 찍거나 사진함에서 골라 환자 폴더에 저장
- *  저장 전 사진은 이 화면에만 있고 휴대폰 저장소에는 남기지 않음 (신분증 등 민감한 사진)
+ *  현장에서 신호가 약해도 쓸 수 있게:
+ *   - [저장]을 누르면 휴대폰에 먼저 보관하고 뒤에서 한 장씩 올림 → 바로 다음 환자로 넘어갈 수 있음
+ *   - 올라간 사진은 휴대폰에서 바로 지움. 실패하면 남겨 두었다가 신호가 잡히면 다시 올림 (서버가 같은 사진은 한 번만 저장)
+ *   - 등록 상태는 자동으로 조회하지 않고 [등록 상태 확인]을 누를 때만 조회
  * ===================================================================== */
 const DOC_SLOTS = ['얼굴사진', '신분증', '장기요양인정서', '타병원처방전', '욕창사진']; // 서버(DOC_PHOTOS)와 같아야 함
 let dPics = [];        // 아직 저장 안 한 사진 { id, item, stamp, data }
-let dInfo = null, dInfoKey = '', dBusy = false, dReading = 0;
+let dOut = [];         // [저장]을 눌렀지만 아직 안 올라간 사진 { id, item, stamp, data, person, kept }
+let dInfo = null, dInfoKey = '', dChecking = false, dReading = 0, dSending = false, dFail = '';
+
+/* 휴대폰 보관함 (IndexedDB). 쓸 수 없는 휴대폰이면 화면에만 둠 */
+const BOX = {
+  run(mode, work) {
+    const job = new Promise((ok, bad) => {
+      const o = indexedDB.open('hv_photos', 1);
+      o.onupgradeneeded = () => o.result.createObjectStore('out', { keyPath: 'id' });
+      o.onerror = () => bad(o.error);
+      o.onsuccess = () => {
+        const db = o.result, tx = db.transaction('out', mode), r = work(tx.objectStore('out'));
+        tx.oncomplete = () => { db.close(); ok(r && r.result); };
+        tx.onerror = tx.onabort = () => { db.close(); bad(tx.error); };
+      };
+    });
+    return withTimeout(job, 5000);
+  },
+  put(x) { return this.run('readwrite', s => s.put(x)); },
+  del(id) { return this.run('readwrite', s => s.delete(id)); },
+  all() { return this.run('readonly', s => s.getAll()); }
+};
+function withTimeout(p, ms) {
+  let t;
+  return Promise.race([p, new Promise((_, bad) => { t = setTimeout(() => bad(new Error('응답이 없음')), ms); })]).finally(() => clearTimeout(t));
+}
 
 function dPerson() { return { name: $('d-name').value.trim(), birth: $('d-birth').value.trim(), ltcNo: $('d-ltc').value.trim() }; }
 function dKey(p) { return p.name && /^\d{4}-\d{2}-\d{2}$/.test(p.birth) ? p.name + '|' + p.birth : ''; }
@@ -1838,7 +1866,7 @@ function dErrText(err) {
 /* 환자카드의 [자료등록] */
 function openDocsFor(name, birth) {
   const p = dPerson(), other = dPics.length && (p.name !== name || p.birth !== (birth || ''));
-  if (!other && !dBusy) { $('d-name').value = name; $('d-birth').value = birth || ''; $('d-ltc').value = ''; }
+  if (!other) { $('d-name').value = name; $('d-birth').value = birth || ''; $('d-ltc').value = ''; }
   showTab('docs');
   if (other) dErr(`${p.name || '앞 환자'}님 사진이 아직 저장 전입니다. 먼저 [저장]하거나 [다른 환자]로 비워 주세요.`);
 }
@@ -1848,7 +1876,7 @@ function openDocs() {
   if (!$('d-name').value.trim() && !dPics.length && from) {
     $('d-name').value = from.n.trim(); $('d-birth').value = from.b || ''; $('d-ltc').value = '';
   }
-  dFill(); dLoad(true);
+  dFill(); dLoad();
 }
 /* 신규방문접수에 있는 어르신이면 빈 칸만 채움 */
 function dFill() {
@@ -1857,16 +1885,21 @@ function dFill() {
   if (c.birth && !$('d-birth').value) $('d-birth').value = c.birth;
   if (c.ltcNo && !$('d-ltc').value) $('d-ltc').value = c.ltcNo;
 }
-/* 이 환자의 등록 상태를 불러옴 */
-function dLoad(force) {
-  const p = dPerson(), key = dKey(p);
-  if (key === dInfoKey && !force) return;
-  if (key !== dInfoKey) dInfo = null;
-  dInfoKey = key;
+/* 환자가 바뀌면 앞 환자의 등록 상태를 지움 (조회는 하지 않음) */
+function dLoad() {
+  const key = dKey(dPerson());
+  if (key === dInfoKey) return; // 다시 그리면 누르던 버튼의 터치가 무시됨
+  dInfo = null; dInfoKey = key; dChecking = false;
   dPaint();
-  if (!key || dBusy) return;
-  callServer('getPatientDocs', p).then(r => { if (dInfoKey === key && !dBusy) dGot(r); })
-    .catch(err => { if (dInfoKey === key) dErr('등록 상태를 불러오지 못했습니다(' + dErrText(err) + ').'); });
+}
+/* [등록 상태 확인] */
+function dCheck() {
+  const p = dPerson(), key = dKey(p);
+  if (!key || dChecking) return;
+  dChecking = true; dErr(''); dPaint();
+  withTimeout(callServer('getPatientDocs', p), 40000).then(r => { if (dInfoKey === key) dGot(r); })
+    .catch(err => { if (dInfoKey === key) dErr('등록 상태를 불러오지 못했습니다(' + dErrText(err) + '). 사진 저장은 그대로 할 수 있습니다.'); })
+    .then(() => { if (dInfoKey === key) { dChecking = false; dPaint(); } });
 }
 function dGot(r) {
   dInfo = r;
@@ -1876,7 +1909,7 @@ function dGot(r) {
 function dLink(url, text) { return /^https:/.test(url || '') ? `<a class="btn small" href="${esc(url)}" target="_blank" rel="noopener" style="text-decoration:none">${text}</a>` : ''; }
 function dPaint() {
   const i = dInfo;
-  $('dStatus').innerHTML = !i ? (dInfoKey ? '<div class="note">등록 상태 확인 중…</div>' : '<div class="note">이름과 생년월일을 넣으면 이미 등록된 서류가 표시됩니다.</div>')
+  $('dStatus').innerHTML = !i ? (dInfoKey ? `<button type="button" class="btn small" id="dCheckBtn"${dChecking ? ' disabled' : ''}>${dChecking ? '확인 중…' : '🔍 등록 상태 확인'}</button>` : '<div class="note">이름과 생년월일을 넣어 주세요.</div>')
     : `<div class="ox">${Object.keys(i.consents).map(k => `<span class="badge ${i.consents[k] === 'O' ? 'ok' : 'danger'}">동의서 ${esc(k)} ${esc(i.consents[k])}</span>`).join('')}</div>
       <div class="ox" style="margin-top:10px">${dLink(i.folderUrl, '📁 환자 폴더')}${dLink(i.sheetUrl, '📊 서류현황 시트')}</div>`;
   DOC_SLOTS.forEach((item, n) => {
@@ -1887,25 +1920,39 @@ function dPaint() {
     $('dT' + n).innerHTML = dPics.filter(x => x.item === item)
       .map(x => `<div class="thumb"><img src="${x.data}" alt="${esc(item)}"><button type="button" data-del="${x.id}" aria-label="사진 빼기">✕</button></div>`).join('');
   });
-  if (!dBusy) {
-    $('dSaveBtn').disabled = !!dReading;
-    $('dSaveBtn').textContent = dReading ? '사진 읽는 중…' : dPics.length ? `사진 ${dPics.length}장 저장` : '저장';
-  }
-  $('dState').textContent = dPics.length ? '아직 저장 전입니다. [저장]을 눌러야 드라이브에 올라갑니다' : '사진을 고른 뒤 [저장]을 누르면 환자 폴더에 저장됩니다';
+  $('dSaveBtn').disabled = !!dReading;
+  $('dSaveBtn').textContent = dReading ? '사진 읽는 중…' : dPics.length ? `사진 ${dPics.length}장 저장` : '저장';
+  dPaintQueue();
+  $('dState').textContent = dPics.length ? '아직 저장 전입니다. [저장]을 꼭 눌러 주세요' : '신호가 약해도 [저장]하면 보관했다가 올립니다';
 }
 
-/* 글씨가 읽히는 크기(긴 쪽 2000px)로 줄여 JPEG로 */
+/* 아직 안 올라간 사진 안내 */
+function dPaintQueue() {
+  $('docsCount').textContent = dOut.length ? String(dOut.length) : '';
+  const b = $('dQueue');
+  b.classList.toggle('show', !!dOut.length);
+  if (!dOut.length) { b.innerHTML = ''; return; }
+  const by = {};
+  dOut.forEach(x => { by[x.person.name] = (by[x.person.name] || 0) + 1; });
+  const who = Object.keys(by).map(n => `${esc(n)}님 ${by[n]}장`).join(', ');
+  const kept = dOut.every(x => x.kept);
+  b.innerHTML = (dSending ? `📤 올리는 중 · 남은 사진: ${who}` : `📦 아직 안 올라간 사진: ${who}${dFail ? `<br><small>${esc(dFail)}</small>` : ''}`)
+    + `<br><small>${kept ? '이 휴대폰에 보관 중입니다. 다음 환자로 넘어가도 되고, 앱을 닫아도 다시 열면 이어서 올립니다.' : '⚠ 이 휴대폰에는 보관할 수 없습니다. 다 올라갈 때까지 앱을 닫지 마세요.'}</small>`
+    + (dSending ? '' : '<br><button type="button" class="btn small" data-q="send" style="margin:8px 0 0">다시 보내기</button> <button type="button" class="btn small" data-q="drop">지우기</button>');
+}
+
+/* 글씨가 읽히면서 약한 신호에도 올라갈 크기(긴 쪽 1600px)로 줄여 JPEG로 */
 function docPhoto(file) {
   return new Promise((ok, bad) => {
     const url = URL.createObjectURL(file), im = new Image();
     im.onerror = () => { URL.revokeObjectURL(url); bad(new Error('사진을 열 수 없습니다')); };
     im.onload = () => {
-      const k = Math.min(1, 2000 / Math.max(im.naturalWidth, im.naturalHeight));
+      const k = Math.min(1, 1600 / Math.max(im.naturalWidth, im.naturalHeight));
       const cv = document.createElement('canvas');
       cv.width = Math.max(1, Math.round(im.naturalWidth * k)); cv.height = Math.max(1, Math.round(im.naturalHeight * k));
       const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(im, 0, 0, cv.width, cv.height);
       URL.revokeObjectURL(url);
-      const data = cv.toDataURL('image/jpeg', 0.85);
+      const data = cv.toDataURL('image/jpeg', 0.75);
       cv.width = cv.height = 0; // 아이폰 메모리 비우기
       if (data.length < 100) bad(new Error('사진을 읽지 못했습니다')); else ok(data);
     };
@@ -1927,36 +1974,55 @@ async function dAdd(input) {
   if (bad) dErr(`${item} ${bad}장을 열지 못했습니다. 다른 사진으로 골라 주세요.`);
 }
 async function dSave() {
-  if (dBusy) return;
   const p = dPerson();
   if (!p.name) return dErr('환자 이름을 입력해 주세요.');
   if (!dKey(p)) return dErr('생년월일을 8자리로 입력해 주세요. 이름이 같은 분의 사진이 섞이지 않게 꼭 필요합니다. (예: 19450312)');
   if (!dPics.length) return dErr('저장할 사진을 먼저 찍거나 골라 주세요.');
   dErr(''); $('dOk').classList.remove('show');
-  dBusy = true; dInfoKey = dKey(p);
-  $('docsMain').classList.add('busy');
-  $('dSaveBtn').disabled = $('dNewBtn').disabled = true;
-  document.querySelectorAll('#docsMain input').forEach(x => { x.disabled = true; });
-  const total = dPics.length;
-  let done = 0, res = null, fail = null;
-  try {
-    while (dPics.length) {
-      $('dSaveBtn').textContent = `저장 중… ${done + 1}/${total}`;
-      const x = dPics[0];
-      res = await callServer('savePatientPhoto', { id: x.id, person: p, item: x.item, stamp: x.stamp, data: x.data });
-      dPics.shift(); done++;
+  const list = dPics.map(x => Object.assign({}, x, { person: p, kept: true }));
+  dPics = [];
+  dOut = dOut.concat(list);
+  dPaint();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  for (const x of list) { try { await BOX.put(x); } catch (e) { x.kept = false; } }
+  dPaintQueue();
+  dFlush();
+}
+/* 보관한 사진을 한 장씩 올림. 신호 문제면 멈추고 나중에 다시 */
+async function dFlush() {
+  if (dSending || !dOut.length) return;
+  if (IS_GAS && !LEGACY && !LS.get(KEY_TOKEN, '')) return;
+  if (navigator.onLine === false) { dFail = '지금은 인터넷이 연결되어 있지 않습니다. 연결되면 자동으로 올립니다.'; dPaintQueue(); return; }
+  dSending = true; dFail = '';
+  const tried = {};
+  let sent = 0;
+  for (;;) {
+    const x = dOut.find(o => !tried[o.id]);
+    if (!x) break;
+    tried[x.id] = true;
+    dPaintQueue();
+    const key = dKey(x.person);
+    const more = dOut.some(o => !tried[o.id] && dKey(o.person) === key);
+    try {
+      const r = await withTimeout(callServer('savePatientPhoto', { id: x.id, person: x.person, item: x.item, stamp: x.stamp, data: x.data, more: more }), 90000);
+      dOut = dOut.filter(o => o !== x);
+      sent++;
+      try { await BOX.del(x.id); } catch (e) { /* 다음에 다시 보내도 서버가 한 번만 저장함 */ }
+      if (r && r.counts && dInfoKey === key) dGot(r);
+    } catch (err) {
+      dFail = '올리지 못했습니다(' + dErrText(err) + '). 1분마다 자동으로 다시 시도합니다.';
+      if (!/올바르지|입력해|사진 항목/.test(errText(err))) break; // 사진 한 장의 문제가 아니면 멈춤
     }
-  } catch (err) { fail = err; }
-  dBusy = false;
-  $('docsMain').classList.remove('busy');
-  $('dNewBtn').disabled = false;
-  document.querySelectorAll('#docsMain input').forEach(x => { x.disabled = false; });
-  if (res) dGot(res); else dPaint();
-  if (fail) dErr(`${done ? done + '장은 저장했고, ' : ''}${dPics.length}장을 저장하지 못했습니다(${dErrText(fail)}). 화면을 닫지 말고 다시 [저장]을 눌러 주세요.`);
-  else {
-    flash('dOk', `✅ ${esc(p.name)}님 사진 ${done}장을 환자 폴더에 저장했습니다.${res.demo ? ' (미리보기 — 실제 저장 안 됨)' : ''}`, 15000);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
+  dSending = false;
+  dPaintQueue();
+  if (sent) flash('dOk', `✅ 사진 ${sent}장을 환자 폴더에 저장했습니다.${IS_GAS ? '' : ' (미리보기 — 실제 저장 안 됨)'}`, 15000);
+}
+async function dDrop() {
+  if (dSending || !confirm(`아직 안 올라간 사진 ${dOut.length}장을 지울까요? 되돌릴 수 없습니다.`)) return;
+  const ids = dOut.map(x => x.id);
+  dOut = []; dFail = ''; dPaintQueue();
+  for (const id of ids) { try { await BOX.del(id); } catch (e) {} }
 }
 let dNewArmed = false;
 function dNew() {
@@ -1969,7 +2035,7 @@ function dNew() {
   dNewArmed = false; btn.textContent = '다른 환자';
   dPics = []; ['d-name', 'd-birth', 'd-ltc'].forEach(k => { $(k).value = ''; });
   dErr(''); $('dOk').classList.remove('show');
-  dLoad(); $('d-name').focus();
+  dLoad(); dPaint(); $('d-name').focus();
 }
 function initDocs() {
   $('dSlots').innerHTML = DOC_SLOTS.map((item, n) => `<div class="slot">
@@ -1981,7 +2047,7 @@ function initDocs() {
   $('dSlots').addEventListener('change', e => { if (e.target.dataset.item) dAdd(e.target); });
   $('dSlots').addEventListener('click', e => {
     const id = e.target.dataset && e.target.dataset.del;
-    if (id && !dBusy) { dPics = dPics.filter(x => x.id !== id); dPaint(); }
+    if (id) { dPics = dPics.filter(x => x.id !== id); dPaint(); }
   });
   attachSuggest($('d-name'), p => { $('d-birth').value = p.birth || ''; $('d-ltc').value = p.ltcNo || ''; dFill(); dLoad(); });
   // 이름을 바꾸면 앞 환자의 생년월일·번호가 남지 않게 비움
@@ -1991,8 +2057,21 @@ function initDocs() {
   $('d-birth').addEventListener('change', () => { dFill(); dLoad(); });
   $('dSaveBtn').addEventListener('click', dSave);
   $('dNewBtn').addEventListener('click', dNew);
-  window.addEventListener('beforeunload', e => { if (dPics.length) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', e => { if (dPics.length || dOut.some(x => !x.kept)) { e.preventDefault(); e.returnValue = ''; } });
+  $('dStatus').addEventListener('click', e => { if (e.target.id === 'dCheckBtn') dCheck(); });
+  $('dQueue').addEventListener('click', e => {
+    const q = e.target.dataset && e.target.dataset.q;
+    if (q === 'send') dFlush(); else if (q === 'drop') dDrop();
+  });
+  window.addEventListener('online', dFlush);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) dFlush(); });
+  setInterval(dFlush, 60000);
   dPaint();
+  // 지난번에 못 올린 사진
+  BOX.all().then(list => {
+    dOut = (list || []).filter(x => !dOut.some(o => o.id === x.id)).concat(dOut);
+    dPaintQueue(); dFlush();
+  }).catch(() => {});
 }
 
 /* =====================================================================
@@ -2385,7 +2464,7 @@ function init() {
       loadPeople();
     }).catch(err => { if (!/로그인이 필요/.test(errText(err))) showError('드라이브 연결 확인 필요: ' + errText(err)); });
   if (IS_GAS) {
-    afterLogin = loadServer;
+    afterLogin = () => { loadServer(); dFlush(); };
     if (LEGACY) loadServer();
     else if (!LS.get(KEY_TOKEN, '')) needLogin();
     else { showAcctBtn(); loadServer(); }

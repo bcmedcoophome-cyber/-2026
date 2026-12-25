@@ -14,7 +14,7 @@
  */
 
 const APP_TITLE = '재택의료 사회복지 상담기록';
-const APP_VERSION = '2026-12-25a'; // 서버 코드 버전 (휴대폰 화면 아래에 표시)
+const APP_VERSION = '2026-12-25b'; // 서버 코드 버전 (휴대폰 화면 아래에 표시)
 // 휴대폰 화면을 불러올 주소 (GitHub main의 home-visit/Index.html)
 const HTML_URL = 'https://raw.githubusercontent.com/bcmedcoophome-cyber/-2026/refs/heads/main/home-visit/Index.html';
 const HTML_CACHE_SECONDS = 300; // 5분마다 GitHub에서 새로 읽음
@@ -1096,7 +1096,7 @@ function getPatientDocs_(p) {
   }
 }
 
-/** 사진 1장 저장 { id, person:{name,birth,ltcNo}, item, stamp:'2026-12-25_143022', data:'data:image/jpeg;base64,…' } */
+/** 사진 1장 저장 { id, person:{name,birth,ltcNo}, item, stamp:'2026-12-25_143022', data:'data:image/jpeg;base64,…', more:뒤에 더 있음 } */
 function savePatientPhoto_(a) {
   const p = docPerson_(a && a.person);
   if (DOC_PHOTOS.indexOf(a.item) < 0) throw new Error('알 수 없는 사진 항목입니다.');
@@ -1121,6 +1121,7 @@ function savePatientPhoto_(a) {
       const file = box.createFile(Utilities.newBlob(Utilities.base64Decode(m[1]), 'image/jpeg', name));
       file.setDescription(String(a.id));
     }
+    if (a.more) return { ok: true }; // 같은 환자 사진이 더 오면 O/X는 마지막 장에서 한 번만 맞춤
     return syncDocRow_(ss, p);
   } finally {
     lock.releaseLock();

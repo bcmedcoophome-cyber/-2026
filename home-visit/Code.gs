@@ -14,7 +14,7 @@
  */
 
 const APP_TITLE = '재택의료 사회복지 상담기록';
-const APP_VERSION = '2026-12-10a'; // 서버 코드 버전 (휴대폰 화면 아래에 표시)
+const APP_VERSION = '2026-12-25a'; // 서버 코드 버전 (휴대폰 화면 아래에 표시)
 // 휴대폰 화면을 불러올 주소 (GitHub main의 home-visit/Index.html)
 const HTML_URL = 'https://raw.githubusercontent.com/bcmedcoophome-cyber/-2026/refs/heads/main/home-visit/Index.html';
 const HTML_CACHE_SECONDS = 300; // 5분마다 GitHub에서 새로 읽음
@@ -34,8 +34,11 @@ const CREATE_DOC = true; // 방문 건별 방문기록지(구글 문서)가 필�
 
 function doGet(e) {
   const fresh = e && e.parameter && e.parameter.fresh;
-  return HtmlService.createHtmlOutput(loadHtml_(!!fresh))
-    .setTitle(APP_TITLE)
+  // 앱 주소 끝에 ?v=nurse → 간호사용 화면 (동의서·자료등록 탭만)
+  const nurse = !!(e && e.parameter && e.parameter.v === 'nurse');
+  const html = loadHtml_(!!fresh);
+  return HtmlService.createHtmlOutput(nurse ? html.replace('<body>', '<body data-view="nurse">') : html)
+    .setTitle(nurse ? '재택의료 동의서·자료등록' : APP_TITLE)
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
 }
 
@@ -761,7 +764,7 @@ function styleLabelCell_(cell) {
 
 /* =====================================================================
  *  동의서 — 「장기요양 재택의료센터 시범사업」 신청서 및 개인정보 수집·이용 및 제공 동의서(공단용)
- *  저장 위치: 지정 폴더 / 동의서 / YYYY-MM / 동의서_성명_YYYY-MM-DD.pdf
+ *  저장 위치: 「업무기록지」 / 환자별 서류 / 성명_생년월일 / 동의서(서식)_성명_YYYY-MM-DD.pdf
  *  시트: 같은 기록부의 '동의서' 탭에 한 줄씩
  * ===================================================================== */
 const CONSENT_SHEET = '동의서';
@@ -814,6 +817,8 @@ function saveConsent_(c) {
     const header = ensureHeaders_(sh, Object.keys(data));
     const row = header.map(h => safeCell_(data[h]));
     sh.getRange(sh.getLastRow() + 1, 1, 1, row.length).setNumberFormat('@').setValues([row]);
+    // 환자서류현황 O/X 갱신 (실패해도 동의서 저장은 성공. 다음에 그 환자를 열 때 다시 맞춰짐)
+    try { syncDocRow_(ss, { name: p.name, birth: p.birth, ltcNo: p.ltcNo }); } catch (e) { console.error(e); }
     return { ok: true, pdfUrl: pdfUrl };
   } finally {
     lock.releaseLock();
@@ -890,6 +895,14 @@ function labelTable_(body, rows, labelCols) {
   return t;
 }
 
+/** 동의서 PDF를 넣을 곳: 환자 폴더 (생년월일이 온전하지 않으면 예전처럼 동의서/월 폴더) */
+function consentBox_(folder, c) {
+  let p;
+  try { p = docPerson_(c.person); }
+  catch (e) { return getSubFolder_(getSubFolder_(folder, CONSENT_FOLDER), String(c.date).slice(0, 7)); }
+  return patientFolder_(p, true);
+}
+
 /** 휴대폰에서 원본 서식 위에 찍어 보낸 페이지 이미지들로 PDF를 만듦 */
 function createImagePdf_(folder, c, name) {
   const doc = DocumentApp.create(name);
@@ -914,8 +927,8 @@ function createImagePdf_(folder, c, name) {
       img.setHeight(840);
     });
     doc.saveAndClose();
-    const monthFolder = getSubFolder_(getSubFolder_(folder, CONSENT_FOLDER), String(c.date).slice(0, 7));
-    const pdf = monthFolder.createFile(DriveApp.getFileById(doc.getId()).getAs('application/pdf'));
+    const box = consentBox_(folder, c);
+    const pdf = box.createFile(DriveApp.getFileById(doc.getId()).getAs('application/pdf'));
     pdf.setName(name + '.pdf');
     DriveApp.getFileById(doc.getId()).setTrashed(true);
     return pdf.getUrl();
@@ -1016,8 +1029,8 @@ function createConsentPdf_(folder, c) {
     para_(body, '전자 서명 접수: ' + now + ' · 담당자 ' + (c.staff || ''), { size: 8, color: '#5f6368' });
     doc.saveAndClose();
 
-    const monthFolder = getSubFolder_(getSubFolder_(folder, CONSENT_FOLDER), String(c.date).slice(0, 7));
-    const pdf = monthFolder.createFile(DriveApp.getFileById(doc.getId()).getAs('application/pdf'));
+    const box = consentBox_(folder, c);
+    const pdf = box.createFile(DriveApp.getFileById(doc.getId()).getAs('application/pdf'));
     pdf.setName(name + '.pdf');
     DriveApp.getFileById(doc.getId()).setTrashed(true); // PDF만 남김
     return pdf.getUrl();
@@ -1025,6 +1038,197 @@ function createConsentPdf_(folder, c) {
     try { DriveApp.getFileById(doc.getId()).setTrashed(true); } catch (e2) {}
     throw e;
   }
+}
+
+
+/* =====================================================================
+ *  환자서류 — 얼굴사진·신분증·장기요양인정서·타병원처방전·욕창사진
+ *  저장 위치: 「업무기록지」 폴더 / 환자별 서류 / 홍길동_1945-03-12 / 얼굴사진_홍길동_2026-12-25_143022.jpg
+ *             (이름이 같은 분이 섞이지 않도록 폴더 이름에 생년월일을 붙임)
+ *             동의서 PDF도 같은 환자 폴더에 저장
+ *  시트: 「업무기록지」 폴더의 '환자서류현황' 시트에 환자 1명 = 1줄, 동의서·사진 등록 여부를 O/X로 표시
+ *   - 사진 칸: 환자 폴더에 실제로 파일이 있으면 O (드라이브에서 지우면 다음에 그 환자를 열 때 X)
+ *   - 동의서 칸: '동의서' 탭에 기록이 있으면 O. 종이 동의서를 받아 시트에 직접 O로 적은 것도 그대로 둠
+ * ===================================================================== */
+const HUB_FOLDER_ID = '1reBHfwET1DKBuD14xxgJeuQ2o5nvAv3G'; // 「업무기록지」 폴더: 환자별 서류와 현황 시트가 모이는 곳
+const DOCS_FOLDER = '환자별 서류';
+const DOCS_SHEET = '환자서류현황';
+const DOC_PHOTOS = ['얼굴사진', '신분증', '장기요양인정서', '타병원처방전', '욕창사진'];
+const DOC_CONSENTS = ['공단용', '재택의료센터용', '일차의료', '장애인주치의']; // 화면의 동의서 종류 이름과 같아야 함
+const consentCol_ = label => '동의서(' + label + ')';
+const DOC_HEADERS = ['이름', '생년월일', '장기요양번호'].concat(DOC_CONSENTS.map(consentCol_), DOC_PHOTOS, ['환자폴더', '최근수정']);
+
+function docPerson_(p) {
+  const name = String((p && p.name) || '').replace(/[\\/:*?"<>|_]/g, ' ').trim();
+  const birth = String((p && p.birth) || '').trim();
+  if (!name) throw new Error('환자 이름을 입력해 주세요.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(birth)) throw new Error('생년월일을 8자리로 입력해 주세요. (예: 19450312)');
+  return { name: name, birth: birth, ltcNo: ltcText_(p.ltcNo) };
+}
+function ltcText_(v) { const s = String(v || '').trim(); return /^L?$/i.test(s) ? '' : s; }
+
+function hubFolder_() {
+  try { return DriveApp.getFolderById(HUB_FOLDER_ID); }
+  catch (e) { throw new Error('「업무기록지」 폴더에 접근할 수 없습니다. 폴더 주인에게 편집자 공유를 요청하세요.'); }
+}
+
+/** 환자 폴더 (create가 아니면 없을 때 null) */
+function patientFolder_(p, create) {
+  const folder = hubFolder_();
+  const name = p.name + '_' + p.birth;
+  if (create) return getSubFolder_(getSubFolder_(folder, DOCS_FOLDER), name);
+  const top = folder.getFoldersByName(DOCS_FOLDER);
+  if (!top.hasNext()) return null;
+  const it = top.next().getFoldersByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+
+/** 환자를 고르면: 항목별 등록 장수와 동의서 O/X */
+function getPatientDocs_(p) {
+  p = docPerson_(p);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const { ss } = ensureStorage_();
+    return syncDocRow_(ss, p, true);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** 사진 1장 저장 { id, person:{name,birth,ltcNo}, item, stamp:'2026-12-25_143022', data:'data:image/jpeg;base64,…' } */
+function savePatientPhoto_(a) {
+  const p = docPerson_(a && a.person);
+  if (DOC_PHOTOS.indexOf(a.item) < 0) throw new Error('알 수 없는 사진 항목입니다.');
+  if (!a.id || !/^\d{4}-\d{2}-\d{2}_\d{6}$/.test(String(a.stamp || ''))) throw new Error('사진 정보가 올바르지 않습니다.');
+  const m = String(a.data || '').match(/^data:image\/jpeg;base64,(.+)$/);
+  if (!m) throw new Error('사진 파일이 올바르지 않습니다.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const { ss } = ensureStorage_();
+    const box = patientFolder_(p, true);
+    // 같은 사진을 다시 보낸 경우(신호 끊김)는 건너뛰고, 같은 시각의 다른 사진이면 -2, -3을 붙임
+    const base = [a.item, p.name, a.stamp].join('_');
+    let name = base + '.jpg', done = false;
+    for (let n = 2; ; n++) {
+      const it = box.getFilesByName(name);
+      if (!it.hasNext()) break;
+      if (it.next().getDescription() === String(a.id)) { done = true; break; }
+      name = base + '-' + n + '.jpg';
+    }
+    if (!done) {
+      const file = box.createFile(Utilities.newBlob(Utilities.base64Decode(m[1]), 'image/jpeg', name));
+      file.setDescription(String(a.id));
+    }
+    return syncDocRow_(ss, p);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** 현황 시트 파일 (없으면 「업무기록지」 폴더에 만듦). ss = 동의서 기록이 있는 기록부 */
+function getDocsSheet_(ss) {
+  const id = props_().getProperty('DOCS_SHEET_ID');
+  let book;
+  if (id) {
+    try { book = SpreadsheetApp.openById(id); }
+    catch (e) { throw new Error('환자서류현황 시트를 열 수 없습니다. 관리자에게 알려 주세요.'); }
+  } else {
+    book = SpreadsheetApp.create(DOCS_SHEET);
+    DriveApp.getFileById(book.getId()).moveTo(hubFolder_());
+    book.getSheets()[0].setName(DOCS_SHEET);
+    props_().setProperty('DOCS_SHEET_ID', book.getId());
+  }
+  const sh = book.getSheetByName(DOCS_SHEET) || book.getSheets()[0];
+  if (sh.getLastRow() > 0) return sh;
+  sh.getRange(1, 1, 1, DOC_HEADERS.length).setValues([DOC_HEADERS]);
+  sh.setFrozenRows(1);
+  sh.getRange('1:1').setFontWeight('bold').setBackground('#e8f0fe');
+  // 처음 만들 때: 지금까지 받은 동의서를 모두 옮겨 적음
+  const people = {};
+  consentRows_(ss).forEach(c => {
+    if (!c.name) return;
+    const key = c.name + '|' + c.birth, cur = people[key] || (people[key] = { name: c.name, birth: c.birth, ltcNo: '', forms: [] });
+    if (c.ltcNo) cur.ltcNo = c.ltcNo;
+    cur.forms.push(c.form);
+  });
+  const now = nowText_();
+  const rows = Object.keys(people).map(k => {
+    const p = people[k];
+    return DOC_HEADERS.map(h => {
+      if (h === '이름') return safeCell_(p.name);
+      if (h === '생년월일') return safeCell_(p.birth);
+      if (h === '장기요양번호') return safeCell_(p.ltcNo);
+      if (h === '환자폴더') return '';
+      if (h === '최근수정') return now;
+      return p.forms.some(f => consentCol_(f) === h) ? 'O' : 'X';
+    });
+  });
+  if (rows.length) {
+    sh.getRange(2, 1, rows.length, DOC_HEADERS.length).setNumberFormat('@').setValues(rows).setFontColors(rows.map(oxColors_));
+  }
+  return sh;
+}
+function oxColors_(row) { return row.map(v => v === 'O' ? '#188038' : v === 'X' ? '#c5221f' : '#000000'); }
+function nowText_() { return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss'); }
+
+/** '동의서' 탭의 모든 줄 → [{name, birth, ltcNo, form}] */
+function consentRows_(ss) {
+  const sh = ss.getSheetByName(CONSENT_SHEET);
+  if (!sh || sh.getLastRow() < 2) return [];
+  const values = sh.getRange(1, 1, sh.getLastRow(), sh.getLastColumn()).getDisplayValues();
+  const at = (row, h) => { const i = values[0].indexOf(h); return i >= 0 ? String(row[i] || '').trim() : ''; };
+  return values.slice(1).map(row => ({ name: at(row, '성명'), birth: at(row, '생년월일'),
+    ltcNo: ltcText_(at(row, '장기요양인정번호')), form: at(row, '서식') || DOC_CONSENTS[0] }));
+}
+
+/** 환자 한 분의 줄을 실제 상태(폴더의 사진 + 동의서 기록)에 맞춤.
+ *  onlyLook: 등록된 것이 하나도 없고 줄도 없으면 새 줄을 만들지 않음 */
+function syncDocRow_(ss, p, onlyLook) {
+  const name = String(p.name).trim(), birth = String(p.birth || '').trim();
+  const sh = getDocsSheet_(ss);
+  const header = ensureHeaders_(sh, DOC_HEADERS);
+  const iName = header.indexOf('이름'), iBirth = header.indexOf('생년월일');
+
+  const counts = {};
+  DOC_PHOTOS.forEach(k => { counts[k] = 0; });
+  const box = patientFolder_({ name: name, birth: birth }, false);
+  if (box) {
+    const it = box.getFiles();
+    while (it.hasNext()) { const k = it.next().getName().split('_')[0]; if (k in counts) counts[k]++; }
+  }
+  const consents = consentRows_(ss).filter(c => c.name === name && c.birth === birth);
+
+  const last = sh.getLastRow();
+  const all = last > 1 ? sh.getRange(2, 1, last - 1, header.length).getDisplayValues() : [];
+  const at = all.findIndex(r => r[iName].trim() === name && r[iBirth].trim() === birth);
+  const row = at >= 0 ? all[at].slice() : header.map(() => '');
+  const get = h => row[header.indexOf(h)];
+  const set = (h, v) => { row[header.indexOf(h)] = v; };
+
+  set('이름', name);
+  set('생년월일', birth);
+  const ltc = ltcText_(p.ltcNo) || get('장기요양번호') || consents.map(c => c.ltcNo).filter(Boolean).pop() || '';
+  set('장기요양번호', ltc);
+  DOC_CONSENTS.forEach(k => {
+    const h = consentCol_(k), had = /^[oOㅇ○]$/.test(String(get(h)).trim());
+    set(h, had || consents.some(c => c.form === k) ? 'O' : 'X');
+  });
+  DOC_PHOTOS.forEach(k => set(k, counts[k] ? 'O' : 'X'));
+  set('환자폴더', box ? box.getUrl() : '');
+
+  const changed = at < 0 || row.some((v, i) => v !== all[at][i]);
+  const any = row.indexOf('O') >= 0;
+  if (changed && (at >= 0 || any || !onlyLook)) {
+    set('최근수정', nowText_());
+    const out = row.map(safeCell_);
+    sh.getRange(at >= 0 ? at + 2 : last + 1, 1, 1, out.length).setNumberFormat('@').setValues([out]).setFontColors([oxColors_(out)]);
+  }
+  const consentOX = {};
+  DOC_CONSENTS.forEach(k => { consentOX[k] = get(consentCol_(k)); });
+  return { ok: true, name: name, birth: birth, ltcNo: ltc, counts: counts, consents: consentOX,
+    folderUrl: box ? box.getUrl() : '', sheetUrl: sh.getParent().getUrl() };
 }
 
 
@@ -1040,7 +1244,8 @@ const PW_MIN = 6;
 const ADMIN_ID = 'admin'; // 관리자 아이디
 const API_FNS = { getInitData: getInitData_, getCalendarPeople: getCalendarPeople_, saveDraft: saveDraft_, saveVisit: saveVisit_,
   getPatientCards: getPatientCards_, getTodos: getTodos_, saveTodo: saveTodo_, deleteTodo: deleteTodo_,
-  getSmsSignature: getSmsSignature_, saveConsent: saveConsent_ };
+  getSmsSignature: getSmsSignature_, saveConsent: saveConsent_,
+  getPatientDocs: getPatientDocs_, savePatientPhoto: savePatientPhoto_ };
 const ADMIN_FNS = { adminListUsers: adminListUsers_, adminSaveUser: adminSaveUser_, adminDeleteUser: adminDeleteUser_ };
 
 /** 편집기에서 직접 실행할 때만 허용 (웹에서 부르면 거절) */

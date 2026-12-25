@@ -267,6 +267,7 @@
 
 <main id="cardsMain" hidden>
   <div id="pErr" class="banner danger"></div>
+  <div id="pOk" class="banner ok"></div>
   <div id="pListView">
     <div class="toolbar">
       <input type="search" id="pSearch" placeholder="이름 또는 생년월일로 찾기" autocomplete="off">
@@ -378,6 +379,14 @@
   </div>
   <div class="d-foot"><button class="btn" type="button" id="logoutBtn">로그아웃</button><button class="btn primary" type="button" id="acctClose">닫기</button></div>
 </dialog>
+<dialog id="lkDlg">
+  <div class="d-head" id="lkHead">자원연계</div>
+  <div class="d-body">
+    <div id="lkErr" class="banner danger"></div>
+    <form id="lkForm" autocomplete="off" onsubmit="return false"></form>
+  </div>
+  <div class="d-foot"><button class="btn" type="button" id="lkClose">닫기</button><button class="btn primary" type="button" id="lkSend">연계 의뢰 저장</button></div>
+</dialog>
 <dialog id="savedDlg">
   <div class="d-head">저장된 기록 (아직 전송 안 함)</div>
   <div id="savedList"></div>
@@ -452,7 +461,7 @@ const FORM = [
 ];
 
 /* ======================== 이하 동작 코드 ======================== */
-const SCREEN_VERSION = '2026-12-25b'; // 화면 버전 (GitHub에서 자동으로 불러옴)
+const SCREEN_VERSION = '2026-12-25c'; // 화면 버전 (GitHub에서 자동으로 불러옴)
 const SHOW_TODO = false; // 방문예정 탭: 다시 쓰려면 true (적어 둔 내용은 시트 '방문예정' 탭에 남아 있음)
 const NURSE = document.body.dataset.view === 'nurse'; // 간호사용 링크(?v=nurse): 동의서·자료등록 탭만
 const IS_GAS = typeof google !== 'undefined' && google.script && google.script.run;
@@ -2075,6 +2084,121 @@ function initDocs() {
 }
 
 /* =====================================================================
+ *  자원연계 — 환자카드에서 골라 센터 「연계의뢰 대상자 명단」 시트의 해당 탭에 적음
+ *  내역은 [연계 내역 보기]를 누를 때만 조회 (현장 부담 최소화)
+ * ===================================================================== */
+const LK_PEOPLE = { key: 'guardian', label: '보호자', type: 'text', placeholder: '예: 딸, 배우자, 독거' };
+const LK_SEX = { key: 'sex', label: '성별', type: 'single', options: ['남', '여'], required: true };
+const LK_KINDS = {
+  '건강리더': { reason: '연계사유', fields: [LK_SEX,
+    { key: 'grade', label: '요양등급', type: 'text', placeholder: '예: 4, 없음' },
+    { key: 'living', label: '거주', type: 'single', options: ['독거', '부부', '자녀', '독거/요양', '부부/요양', '자녀/요양'] },
+    { key: 'disease', label: '질환 및 특이사항', type: 'memo' }] },
+  '홍반장': { reason: '특이사항', optional: true, phone: '보호자 전화번호', fields: [
+    { key: 'service', label: '연계서비스', type: 'single', options: ['이발 미용', '영양죽', '환경정리', '방역'], required: true }, LK_SEX,
+    { key: 'guardian', label: '보호자', type: 'single', options: ['가족', '독거', '요보사', '지인', '건강지킴이', '건강리더'] },
+    { key: 'callable', label: '통화가능여부', type: 'single', options: ['가능', '어려움'] }] },
+  '작업치료': { reason: '의뢰사유', fields: [LK_PEOPLE] },
+  '구강연계': { reason: '의뢰사유', fields: [LK_PEOPLE] },
+  '후원품': { reason: '의뢰사유', fields: [
+    { key: 'service', label: '품목·지원', type: 'single', options: ['약달력', '선풍기', '전기장판', '긴급지원', '등급지원', '주거지원', '수리', '병원연계'], required: true },
+    LK_PEOPLE,
+    { key: 'given', label: '전달 여부', type: 'single', options: ['아직', '전달함'] },
+    { key: 'giver', label: '배달자', type: 'text' }] }
+};
+let lk = null, lkBusy = false, lkSending = false;
+let lkGot = { key: '', links: null, failed: [], sheetUrl: '' };
+
+function lkErr(msg) { const b = $('lkErr'); b.textContent = msg; b.classList.toggle('show', !!msg); if (msg) b.scrollIntoView({ block: 'nearest' }); }
+function openLink(c) {
+  // 같은 분의 쓰던 의뢰가 있으면 이어서 씀
+  if (!lk || lk.cardKey !== c.key) {
+    const p = findCal(c.name, c.birth) || {}, info = c.info || {};
+    lk = { id: uid(), cardKey: c.key, kind: '', name: c.name, birth: c.birth, author: LS.get(KEY_AUTHOR, '') || '', phone: p.phone || '', addr: p.addr || '',
+      grade: String(info['장기요양등급'] || p.grade || '').replace(/^([1-5])등급$/, '$1'),
+      living: { '독거': '독거', '노부부': '부부', '자녀 동거': '자녀' }[info['동거형태']] || '', given: '아직' };
+  }
+  $('lkHead').textContent = `🤝 ${c.name}님 자원연계`;
+  lkErr(''); lkRender();
+  $('lkDlg').showModal();
+}
+function lkField(f) {
+  const v = lk[f.key] || '', lab = `${esc(f.label)}${f.required ? ' <span class="req">*</span>' : ''}`;
+  if (f.type === 'single') return `<div class="field"><span class="label">${lab}</span><div class="chips">${f.options.map(o =>
+    `<button type="button" class="chip" data-lk="${f.key}" data-val="${esc(o)}" aria-pressed="${v === o}">${esc(o)}</button>`).join('')}</div></div>`;
+  const ph = f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : '';
+  return `<div class="field"><label for="lk-${f.key}">${lab}</label>${f.type === 'memo'
+    ? `<textarea id="lk-${f.key}" data-lkin="${f.key}"${ph}>${esc(v)}</textarea>`
+    : `<input type="${f.type}" id="lk-${f.key}" data-lkin="${f.key}" value="${esc(v)}"${ph}>`}</div>`;
+}
+function lkFields() {
+  const k = LK_KINDS[lk.kind];
+  return k.fields.concat([
+    { key: 'reason', label: k.reason, type: 'memo', required: !k.optional },
+    { key: 'phone', label: k.phone || '연락처', type: 'tel' },
+    { key: 'addr', label: '주소', type: 'text' },
+    { key: 'author', label: '작성자', type: 'text', required: true }]);
+}
+function lkRender() {
+  $('lkForm').innerHTML = lkField({ key: 'kind', label: '어디로 연계할까요?', type: 'single', options: Object.keys(LK_KINDS), required: true })
+    + (lk.kind ? lkFields().map(lkField).join('') : '');
+  $('lkSend').disabled = !lk.kind || lkSending;
+  $('lkSend').textContent = lkSending ? '저장 중…' : '연계 의뢰 저장';
+}
+async function lkSave() {
+  if (!lk || !lk.kind || lkSending) return;
+  const miss = lkFields().filter(f => f.required && !hasValue(lk[f.key])).map(f => f.label);
+  if (miss.length) return lkErr('필수 항목을 채워 주세요: ' + miss.join(', '));
+  lkErr('');
+  const cur = lk, a = { id: cur.id, kind: cur.kind, name: cur.name, birth: cur.birth };
+  lkFields().forEach(f => { a[f.key] = cur[f.key] || ''; });
+  lkSending = true; lkRender();
+  try {
+    const r = await withTimeout(callServer('saveLink', a), 60000);
+    if (lk === cur) lk = null;
+    $('lkDlg').close();
+    flash('pOk', `✅ ${esc(a.name)}님 ${esc(a.kind)}${a.service ? '(' + esc(a.service) + ')' : ''} 연계를 「연계의뢰 대상자 명단」${r.tab ? ' ' + esc(r.tab) + ' 탭' : ''}에 적었습니다.${r.demo ? ' (미리보기 — 실제 저장 안 됨)' : ''}`, 12000);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (lkGot.key === cur.cardKey) { lkGot = { key: '', links: null, failed: [], sheetUrl: '' }; renderCards(); } // 새 내역은 다시 눌러서 확인
+  } catch (err) {
+    lkErr('저장하지 못했습니다(' + dErrText(err) + '). 적은 내용은 그대로 있으니 신호가 잡히면 다시 [연계 의뢰 저장]을 눌러 주세요. 두 번 적히지 않습니다.');
+  } finally {
+    lkSending = false;
+    if (lk) lkRender();
+  }
+}
+function loadLinks(c) {
+  if (lkBusy) return;
+  lkBusy = true; renderCards();
+  withTimeout(callServer('getLinks', { name: c.name, birth: c.birth }), 40000)
+    .then(r => { lkGot = { key: c.key, links: r.links || [], failed: r.failed || [], sheetUrl: r.sheetUrl || '' }; })
+    .catch(err => pageError('연계 내역을 불러오지 못했습니다(' + dErrText(err) + ').'))
+    .then(() => { lkBusy = false; renderCards(); });
+}
+function linksHtml(key) {
+  if (lkGot.key !== key || !lkGot.links) return '';
+  const cls = s => /종결|취소|거절|미연계/.test(s) ? 'muted' : /연계|완료|관리/.test(s) ? 'ok' : '';
+  return (lkGot.links.length ? lkGot.links.map(x => `<div class="pcard" style="cursor:default">
+      <div class="top"><b>${esc(x.kind)}</b>${x.service && x.service !== x.kind ? `<span class="sub">${esc(x.service)}</span>` : ''}<span class="badge ${cls(x.status)}">${esc(x.status || '상태 미기재')}</span></div>
+      <div class="sub">${esc([x.date, x.author].filter(Boolean).join(' · '))}${x.sure ? '' : ' · ⚠ 생년월일이 없어 이름만 같은 분일 수 있음'}</div>
+      ${x.reason ? `<div class="tl-body" style="margin-top:4px">${esc(x.reason)}</div>` : ''}</div>`).join('') : '<div class="empty" style="padding:12px">연계 내역이 없습니다.</div>')
+    + (lkGot.failed.length ? `<div class="sub">읽지 못한 탭: ${esc(lkGot.failed.join(', '))}</div>` : '') + dLink(lkGot.sheetUrl, '📊 연계 명단 시트');
+}
+function initLinks() {
+  $('lkForm').addEventListener('click', e => {
+    const b = e.target.closest('[data-lk]');
+    if (!b || lkSending) return;
+    const k = b.dataset.lk, v = b.dataset.val;
+    if (k === 'kind') { if (lk.kind !== v) { lk.kind = v; lk.service = ''; lk.guardian = ''; } } // 종류마다 고르는 값이 다름
+    else lk[k] = lk[k] === v ? '' : v;
+    lkErr(''); lkRender();
+  });
+  $('lkForm').addEventListener('input', e => { const k = e.target.dataset.lkin; if (k) lk[k] = e.target.value; });
+  $('lkSend').addEventListener('click', lkSave);
+  $('lkClose').addEventListener('click', () => $('lkDlg').close());
+}
+
+/* =====================================================================
  *  환자카드 탭 — 전송·저장한 방문기록을 환자별로 묶어 날짜순으로 보여 줌
  *  방문예정 탭 — 방문해야 할 분 목록 (시트 '방문예정' 탭에 저장, 팀이 같이 봄)
  * ===================================================================== */
@@ -2091,6 +2215,7 @@ function demoServer(fn, arg) {
   if (fn === 'getInitData') return { patients: [] };
   if (fn === 'getPatientCards') return { cards: [] };
   if (fn === 'getPatientDocs' || fn === 'savePatientPhoto') return { ok: true, demo: true, counts: {}, consents: {} };
+  if (fn === 'getLinks') return { links: [], failed: [] };
   if (fn === 'getTodos') return { todos: LS.get(KEY_DEMO_TODO, []) };
   if (fn === 'saveTodo') {
     const list = LS.get(KEY_DEMO_TODO, []);
@@ -2189,6 +2314,8 @@ function renderCardDetail(c) {
         ${SHOW_TODO ? '<button type="button" class="btn" data-act="plan">📅 방문예정 추가</button>' : '<button type="button" class="btn" data-act="docs">📎 자료등록</button>'}
       </div>
     </div>
+    <div class="toolbar" style="margin-top:16px"><b class="grow">🤝 자원연계</b><button type="button" class="btn small" data-act="lk-look"${lkBusy ? ' disabled' : ''}>${lkBusy ? '확인 중…' : '연계 내역 보기'}</button><button type="button" class="btn small primary" data-act="lk-new">+ 연계하기</button></div>
+    <div id="lkList">${linksHtml(c.key)}</div>
     ${planned.length ? `<div class="sec-title">방문예정 ${planned.length}건</div>${planned.map(todoHtml).join('')}` : ''}
     <div class="sec-title">방문 기록 ${c.visits.length}건 · 최근 순 (누르면 펼쳐짐)</div>
     <div class="timeline">${c.visits.map(visitHtml).join('')}</div>`;
@@ -2372,6 +2499,8 @@ function onListAction(e) {
   else if (act === 'back') { cardKey = ''; renderCards(); }
   else if (act === 'toggle') el.classList.toggle('open');
   else if (act === 'write' && c) startVisitFor(c.name, c.birth);
+  else if (act === 'lk-new' && c) openLink(c);
+  else if (act === 'lk-look' && c) loadLinks(c);
   else if (act === 'docs' && c) openDocsFor(c.name, c.birth);
   else if (act === 'plan' && c) { showTab('todo'); tFormReset(); tFormFill({ name: c.name, birth: c.birth }); $('t-note').focus(); }
   else if (act === 't-done' && t) setTodoDone(t.id, !t.done);
@@ -2416,6 +2545,7 @@ function init() {
   render();
   initConsent();
   initDocs();
+  initLinks();
   initLists();
   state = Object.assign(freshState(), LS.get(KEY_DRAFT, {}));
   paint();

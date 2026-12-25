@@ -14,7 +14,7 @@
  */
 
 const APP_TITLE = '재택의료 사회복지 상담기록';
-const APP_VERSION = '2026-12-25b'; // 서버 코드 버전 (휴대폰 화면 아래에 표시)
+const APP_VERSION = '2026-12-25c'; // 서버 코드 버전 (휴대폰 화면 아래에 표시)
 // 휴대폰 화면을 불러올 주소 (GitHub main의 home-visit/Index.html)
 const HTML_URL = 'https://raw.githubusercontent.com/bcmedcoophome-cyber/-2026/refs/heads/main/home-visit/Index.html';
 const HTML_CACHE_SECONDS = 300; // 5분마다 GitHub에서 새로 읽음
@@ -1234,6 +1234,169 @@ function syncDocRow_(ss, p, onlyLook) {
 
 
 /* =====================================================================
+ *  자원연계 — 환자카드에서 고른 연계를 센터 「연계의뢰 대상자 명단」 시트의 해당 탭에 한 줄 적음
+ *  - 열은 이름으로 찾음 (열 순서를 바꿔도 되지만, 열 이름을 바꾸면 아래 표도 고쳐야 함)
+ *  - 이미 적힌 줄·수식·체크박스는 건드리지 않고, 마지막 줄 다음의 빈 줄에만 적음
+ *  - 진행 상태(연계·대기·종결 등)는 지금처럼 시트에서 고치면 환자카드의 연계 내역에 그대로 보임
+ *  - 같은 의뢰를 다시 보내도(신호 끊김) 두 번 적지 않도록 기록부의 '자원연계' 탭에 기록ID를 남김
+ * ===================================================================== */
+const LINK_BOOK_ID = '1G3H-VGYDilMwvR8RDVqxvOmjdaLzFw3XIBZhYy67dL8';
+const LINK_LOG = '자원연계';
+const LINK_LOG_HEADERS = ['기록ID', '등록시각', '작성자', '이름', '생년월일', '종류', '서비스', '시트탭', '줄'];
+// name·birth·status·date·service·reason·author: 그 탭의 열 이름 (공백·줄바꿈은 무시)
+const LINK_TABS = {
+  '건강리더': { tab: '리더.지킴이 연계', no: 'no', name: '이름', birth: '생년원일', status: '연계여부', date: '작성일', reason: '연계사유', author: '작성자' },
+  '홍반장': { tab: '홍반장', no: '번호', name: '성명', birth: '생년월일-뒷첫자리', status: '연계여부', date: '서비스일', service: '연계서비스', reason: '특이사항', author: '작성자' },
+  '작업치료': { tab: '작업치료', no: 'no', name: '성명', birth: '생년월일', status: '연계결과', date: '작성일', reason: '의뢰사유', author: '작성자' },
+  '구강연계': { tab: '통돌연계', no: 'no', name: '성명', birth: '생년월일', status: '연계결과', date: '연계일자', service: '연계서비스', reason: '의뢰사유', author: '작성자' },
+  '후원품': { tab: '후원품', no: 'no', name: '성명', birth: '생년월일', status: '연계결과', date: '연계일', service: '연계서비스', reason: '의뢰사유', author: '작성자' },
+  '전기장판': { tab: '전기장판 후원', name: '대상자이름', birth: '생년월일', reason: '후원사유', author: '기타' }
+};
+function squash_(v) { return String(v == null ? '' : v).replace(/\s/g, ''); }
+
+/** 탭과 열 위치 { sh, top:제목 줄, col:{열이름: 번호} } */
+function linkTab_(book, t) {
+  const sh = book.getSheetByName(t.tab);
+  if (!sh) throw new Error('「연계의뢰 대상자 명단」 시트에 "' + t.tab + '" 탭이 없습니다.');
+  const rows = sh.getRange(1, 1, 3, sh.getLastColumn()).getDisplayValues();
+  const i = rows.findIndex(r => r.some(v => squash_(v) === t.name));
+  if (i < 0) throw new Error('"' + t.tab + '" 탭에서 "' + t.name + '" 열을 찾지 못했습니다. 열 이름이 바뀌었는지 확인해 주세요.');
+  const col = {};
+  rows[i].forEach((v, k) => { const h = squash_(v); if (h && !col[h]) col[h] = k + 1; });
+  return { sh: sh, top: i + 1, col: col };
+}
+
+/** 그 환자의 연계 내역 { name, birth } → 탭 전체에서 이름(+생년월일)이 같은 줄 */
+function getLinks_(p) {
+  const name = intakeName_(p && p.name), birth = String((p && p.birth) || '');
+  if (!name) throw new Error('이름을 입력해 주세요.');
+  const book = SpreadsheetApp.openById(LINK_BOOK_ID);
+  const out = [], failed = [];
+  Object.keys(LINK_TABS).forEach(kind => {
+    const t = LINK_TABS[kind];
+    let x;
+    try { x = linkTab_(book, t); } catch (e) { failed.push(t.tab); return; }
+    const last = x.sh.getLastRow();
+    if (last <= x.top) return;
+    x.sh.getRange(x.top + 1, 1, last - x.top, x.sh.getLastColumn()).getDisplayValues().forEach(row => {
+      const at = h => h && x.col[h] ? String(row[x.col[h] - 1] || '').trim() : '';
+      if (intakeName_(at(t.name)) !== name) return;
+      const b = intakeBirth_(at(t.birth));
+      if (b && birth && b !== birth) return; // 이름만 같은 다른 분
+      const service = kind === '전기장판' ? '전기장판' : at(t.service);
+      out.push({ kind: kind === '전기장판' ? '후원품' : kind === '구강연계' && !/구강|다학제/.test(service) ? '통합돌봄' : kind,
+        service: service, status: at(t.status), date: at(t.date), reason: at(t.reason), author: at(t.author), sure: !!(b && birth) });
+    });
+  });
+  return { links: out, failed: failed, sheetUrl: book.getUrl() };
+}
+
+/** 연계 의뢰 1건 { id, kind, name, birth, author, phone, addr, reason, service, guardian, sex, grade, living, disease, callable, given, giver } */
+function saveLink_(a) {
+  a = a || {};
+  const name = String(a.name || '').trim(), birth = String(a.birth || '');
+  if (!a.id || !name) throw new Error('이름을 입력해 주세요.');
+  if (!String(a.author || '').trim()) throw new Error('작성자를 입력해 주세요.');
+  const kind = a.kind === '후원품' && a.service === '전기장판' ? '전기장판' : a.kind;
+  const t = LINK_TABS[kind];
+  if (!t) throw new Error('연계 종류를 골라 주세요.');
+  if ((kind === '홍반장' || kind === '후원품') && !a.service) throw new Error('서비스를 골라 주세요.');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const { ss } = ensureStorage_();
+    let log = ss.getSheetByName(LINK_LOG);
+    if (!log) {
+      log = ss.insertSheet(LINK_LOG);
+      log.getRange(1, 1, 1, LINK_LOG_HEADERS.length).setValues([LINK_LOG_HEADERS]);
+      log.setFrozenRows(1);
+      log.getRange('1:1').setFontWeight('bold').setBackground('#e8f0fe');
+    }
+    const book = SpreadsheetApp.openById(LINK_BOOK_ID);
+    if (findRowById_(log, a.id)) return { ok: true, duplicate: true, tab: t.tab, sheetUrl: book.getUrl() };
+
+    const x = linkTab_(book, t), sh = x.sh;
+    // 사람이 적은 마지막 줄 찾기 (미리 채워 둔 번호·수식·체크박스는 빈 줄로 봄)
+    const n = Math.max(sh.getLastRow() - x.top, 0);
+    const watch = [t.name, t.author, t.service, t.reason, '주소', '대상자주소', '연락처'].filter(h => h && x.col[h]).map(h => x.col[h] - 1);
+    const body = n ? sh.getRange(x.top + 1, 1, n, sh.getLastColumn()).getDisplayValues() : [];
+    let used = body.length;
+    while (used > 0 && !watch.some(k => String(body[used - 1][k]).trim())) used--;
+    const r = x.top + used + 1;
+    if (r > sh.getMaxRows()) sh.insertRowAfter(sh.getMaxRows());
+
+    const cells = linkCells_(kind, a, name, birth);
+    const noCol = t.no && x.col[t.no];
+    if (noCol && !String((body[used] || [])[noCol - 1] || '').trim()) {
+      cells[t.no] = used ? (Number(body[used - 1][noCol - 1]) || used) + 1 : 1;
+    }
+    const wrote = [];
+    try {
+      Object.keys(cells).forEach(h => {
+        const v = cells[h];
+        if (v === '' || v == null || !x.col[h]) return;
+        const cell = sh.getRange(r, x.col[h]);
+        wrote.push(cell);
+        if (typeof v === 'object') cell.setNumberFormat('yyyy-mm-dd').setValue(v.date);
+        else cell.setValue(typeof v === 'string' ? safeCell_(v) : v);
+      });
+      if (kind === '건강리더' && x.col['나이(만)'] && birth) {
+        const cell = sh.getRange(r, x.col['나이(만)']);
+        wrote.push(cell);
+        cell.setFormula('=DATEDIF(' + sh.getRange(r, x.col[t.birth]).getA1Notation() + ', TODAY(), "Y")');
+      }
+      SpreadsheetApp.flush(); // 시트의 입력 규칙에 걸리면 여기서 오류
+    } catch (e) {
+      wrote.forEach(cell => { try { cell.clearContent(); } catch (e2) {} }); // 반만 적힌 줄이 남지 않게
+      throw new Error('"' + t.tab + '" 탭에 적지 못했습니다: ' + (e && e.message || e));
+    }
+    const row = [a.id, nowText_(), a.author, name, birth, a.kind, a.service || '', t.tab, String(r)].map(safeCell_);
+    log.getRange(log.getLastRow() + 1, 1, 1, row.length).setNumberFormat('@').setValues([row]);
+    return { ok: true, tab: t.tab, row: r, sheetUrl: book.getUrl() };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** 탭마다 쓰던 방식 그대로 (생년월일 모양, 날짜 모양, 처음 상태 '대기' 등) */
+function linkCells_(kind, a, name, birth) {
+  const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const short = birth ? birth.slice(2).replace(/-/g, '') : '';
+  const six = /^0/.test(short) ? "'" + short : short; // 450312
+  const text = v => String(v || '').trim();
+  const phone = text(a.phone), addr = text(a.addr), reason = text(a.reason), author = text(a.author);
+  if (kind === '건강리더') {
+    return { '의뢰처': '부천시민의원', '작성일': { date: now }, '작성자': author, '이름': name, '생년원일': birth ? { date: birth } : '',
+      '성별': text(a.sex), '요양등급': text(a.grade).replace(/^([1-5])등급$/, '$1'), '거주': text(a.living), '연락처': phone, '주소': addr,
+      '연계사유': reason, '질환및특이사항': text(a.disease), '연계여부': '대기' };
+  }
+  if (kind === '홍반장') {
+    const old = birth < '2000';
+    const digit = a.sex === '남' ? (old ? '1' : '3') : a.sex === '여' ? (old ? '2' : '4') : '';
+    return { '작성자': author, '성명': name, '생년월일-뒷첫자리': birth ? birth.replace(/-/g, '.') + (digit ? '-' + digit : '') : '',
+      '주소': addr, '보호자': text(a.guardian), '보호자전화번호': phone, '통화가능여부': a.callable === '가능' ? true : '',
+      '연계여부': '대기', '연계서비스': text(a.service), '특이사항': reason };
+  }
+  if (kind === '작업치료') {
+    return { '작성일': "'" + now.slice(2).replace(/-/g, '.'), '작성자': author, '성명': name, '생년월일': six, '보호자': text(a.guardian),
+      '연락처': phone, '주소': addr, '의뢰사유': reason, '연계결과': '대기' };
+  }
+  if (kind === '구강연계') {
+    const gu = addr.match(/원미구|소사구|오정구/);
+    return { '작성자': author, '성명': name, '지역': gu ? gu[0] : '', '생년월일': six, '보호자': text(a.guardian), '연락처': phone, '주소': addr,
+      '의뢰사유': reason, '연계서비스': '다학제 구강진료', '연계일자': { date: now } };
+  }
+  if (kind === '전기장판') {
+    return { '대상자이름': name, '연락처': phone, '생년월일': birth.replace(/-/g, '.'), '대상자주소': addr, '후원사유': reason,
+      '기타': [author, a.given === '전달함' ? '전달함 ' + now : '', text(a.giver) ? '배달 ' + text(a.giver) : ''].filter(Boolean).join(' / ') };
+  }
+  return { '작성자': author, '성명': name, '생년월일': six, '보호자': text(a.guardian), '연락처': phone, '주소': addr, '의뢰사유': reason,
+    '연계서비스': text(a.service), '연계결과': a.given === '전달함' ? '연계' : '', '배달자': text(a.giver), '연계일': a.given === '전달함' ? { date: now } : '' };
+}
+
+
+/* =====================================================================
  *  로그인 — 직원별 이름+비밀번호, 관리자가 계정 관리
  *  - 화면이 서버에 부탁하는 일은 모두 api()를 거치며, 로그인 증표가 없으면 아무 정보도 주지 않음
  *  - 비밀번호는 원문을 저장하지 않음 (소금+SHA-256 여러 번)
@@ -1246,7 +1409,8 @@ const ADMIN_ID = 'admin'; // 관리자 아이디
 const API_FNS = { getInitData: getInitData_, getCalendarPeople: getCalendarPeople_, saveDraft: saveDraft_, saveVisit: saveVisit_,
   getPatientCards: getPatientCards_, getTodos: getTodos_, saveTodo: saveTodo_, deleteTodo: deleteTodo_,
   getSmsSignature: getSmsSignature_, saveConsent: saveConsent_,
-  getPatientDocs: getPatientDocs_, savePatientPhoto: savePatientPhoto_ };
+  getPatientDocs: getPatientDocs_, savePatientPhoto: savePatientPhoto_,
+  getLinks: getLinks_, saveLink: saveLink_ };
 const ADMIN_FNS = { adminListUsers: adminListUsers_, adminSaveUser: adminSaveUser_, adminDeleteUser: adminDeleteUser_ };
 
 /** 편집기에서 직접 실행할 때만 허용 (웹에서 부르면 거절) */
